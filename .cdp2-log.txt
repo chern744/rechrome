@@ -1,7 +1,0 @@
-start
-browser: Chrome/158.0.8127.107
-page: about:blank
-ws connected
-RAW 138 bytes hex: 485454502f312e312031303120576562536f636b65742050726f746f636f6c2048616e647368616b650d0a5570677261
-post-handshake buf len: 0
-UNHANDLED Error: CDP timeout: Page.enable

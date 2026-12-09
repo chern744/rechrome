@@ -4,3 +4,8 @@ dist/
 out/
 *.log
 .DS_Store
+.probe-*
+.cdp2-log.txt
+.cdp2-out.txt
+.attempt-copy.ps1
+.inspect-chrome.ps1
