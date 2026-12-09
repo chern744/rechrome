@@ -6,7 +6,7 @@ saved passwords, a configurable homepage and a browsable history — nothing els
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
-│  ● Google  ✕ │ Wikipedia ✕ │ +                          –  ▢  ✕  │  tab strip
+│  ● Google  ✕ │ Wikipedia ✕ │ +                         –  ▢  ✕ │  tab strip
 ├──────────────────────────────────────────────────────────────────┤
 │  ← → ⟳ ⌂   🔒 www.google.com                        ☆  ⋮  (B)   │  toolbar
 ├──────────────────────────────────────────────────────────────────┤
@@ -227,3 +227,4 @@ set SCENARIO=google && npx electron scripts/dev-capture.js
   answers those as Chrome does.
 - The browser has no extensions, sync, profiles or download manager — it is deliberately
   minimal.
+- ReChrome currently does not support "Sign in with Google" option.
