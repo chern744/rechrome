@@ -1,0 +1,18 @@
+{
+  "name": "rechrome",
+  "productName": "ReChrome",
+  "version": "1.0.0",
+  "description": "A minimalistic Chromium-based browser with password storing, URL autofill, custom homepage and history.",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "build": "node scripts/build.js",
+    "test": "electron scripts/smoke.js",
+    "capture": "electron scripts/dev-capture.js"
+  },
+  "author": "",
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^33.0.0"
+  }
+}
