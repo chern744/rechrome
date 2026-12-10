@@ -78,17 +78,24 @@ function domainMatchesUrls(domain, urls) {
  */
 async function clearCookiesFor(session, urls) {
   if (!session || !session.cookies || !urls || !urls.length) return 0;
-  const existing = await session.cookies.get({});
   let cleared = 0;
-  for (const cookie of existing) {
-    if (!domainMatchesUrls(cookie.domain, urls)) continue;
-    const host = String(cookie.domain).replace(/^\./, '');
-    const url = `${cookie.secure ? 'https' : 'http'}://${host}${cookie.path || '/'}`;
-    try {
-      await session.cookies.remove(url, cookie.name);
-      cleared++;
-    } catch (_) {
-      /* a cookie we cannot address individually is not fatal */
+  // One pass is not enough: the same name can sit at several scopes (host-only
+  // plus a domain cookie, or two paths), and removing by URL hits only the one
+  // that URL resolves to. Repeat until nothing matching is left, so a jar that
+  // already holds duplicates is repaired rather than added to.
+  for (let pass = 0; pass < 4; pass++) {
+    const existing = await session.cookies.get({});
+    const stale = existing.filter((cookie) => domainMatchesUrls(cookie.domain, urls));
+    if (!stale.length) break;
+    for (const cookie of stale) {
+      const host = String(cookie.domain).replace(/^\./, '');
+      const url = `${cookie.secure ? 'https' : 'http'}://${host}${cookie.path || '/'}`;
+      try {
+        await session.cookies.remove(url, cookie.name);
+        cleared++;
+      } catch (_) {
+        /* a cookie we cannot address individually is not fatal */
+      }
     }
   }
   return cleared;
@@ -455,7 +462,6 @@ class ChromeCdp {
           name: c.name,
           value: c.value || '',
           url: `${c.secure ? 'https' : 'http'}://${String(c.domain).replace(/^\./, '')}${c.path}`,
-          domain: c.domain,
           path: c.path,
           secure: !!c.secure,
           httpOnly: !!c.httpOnly,
@@ -463,6 +469,14 @@ class ChromeCdp {
           // Only a number is accepted; CDP may send null/BigInt for no expiry.
           expirationDate: typeof c.expires === 'number' && c.expires > 0 ? c.expires : undefined,
         };
+        // CDP marks a domain cookie with a leading dot and a host-only cookie
+        // without one. That distinction must survive the copy: writing `domain`
+        // turns a host-only cookie into a domain cookie, so the jar ends up
+        // holding both scopes under the same name. Google's sign-in reads that
+        // as "a problem with your cookie settings" (accounts.google.com/
+        // CookieMismatch) and refuses to sign in.
+        const hostOnly = !String(c.domain).startsWith('.');
+        if (!hostOnly) out.domain = c.domain;
         // __Host- cookies must not carry a Domain attribute.
         if (c.name.startsWith('__Host-')) {
           delete out.domain;

@@ -307,14 +307,14 @@ const lastGoogleLoginOrigin = { origin: null };
 async function finishSignInSync() {
   const cookies = await cdpSync.getCookies(SIGNIN_COOKIE_URLS);
   const signedIn = cookies.some((c) => c && AUTH_COOKIE_NAMES.has(c.name));
-  const synced = await copyCookiesToApp(cookies);
-  cdpSync.disconnect();
-
   if (!signedIn) {
     // Consent/anti-bot cookies exist without an account: keep the window open so
     // the user can finish signing in rather than losing the flow.
-    return { ok: true, signedIn: false, synced };
+    cdpSync.disconnect();
+    return { ok: true, signedIn: false, synced: 0 };
   }
+  const synced = await copyCookiesToApp(cookies);
+  cdpSync.disconnect();
 
   // The session is in the app now; the helper window has done its job. Only the
   // instance ReChrome launched is closed — a user-owned debug Chrome is reused,
@@ -338,10 +338,19 @@ const AUTH_COOKIE_NAMES = new Set([
 
 /**
  * Copy the helper Chrome's Google cookies into the app session.
+ *
+ * The old Google cookies are cleared first. Overlaying them leaves the jar with
+ * the same name at two scopes — a host-only copy from an earlier sync next to a
+ * domain copy from this one — and Chromium then sends `LSID=a; LSID=b`. Google's
+ * sign-in treats that as a broken cookie jar: it bounces every sign-in attempt,
+ * including Drive's, to accounts.google.com/CookieMismatch. Installing one
+ * coherent set instead is what makes the copied session usable.
  */
 async function copyCookiesToApp(cookies) {
   const target = appSession();
   const mapped = cdp.toElectronCookies(cookies);
+  const cleared = await clearCookiesFor(target, SIGNIN_COOKIE_URLS);
+  if (cleared) console.log(`[sync] cleared ${cleared} old Google cookies before install`);
   // session.cookies.set takes a single cookie; arrays fail conversion.
   let synced = 0;
   let firstError = null;

@@ -179,6 +179,55 @@ app.whenReady().then(async () => {
     return;
   }
 
+  /* --- Google cookie sync keeps Chrome's scopes intact ------------------- */
+  // Google's sign-in rejects a jar that holds the same name at two scopes
+  // (a host-only copy next to a domain copy) by sending every sign-in attempt,
+  // Drive's included, to accounts.google.com/CookieMismatch. These checks pin
+  // the two behaviours that prevent it: the copy preserves host-only cookies,
+  // and the clear that runs before a sync removes every scope of a name.
+  const { ChromeCdp, clearCookiesFor } = require('../src/cdp');
+  const mapped = new ChromeCdp({ manageLaunch: false }).toElectronCookies([
+    { name: 'SID', value: 'a', domain: '.google.com', path: '/', secure: true, httpOnly: true, expires: -1 },
+    { name: 'ACCOUNT_CHOOSER', value: 'b', domain: 'accounts.google.com', path: '/', secure: true, httpOnly: true, expires: -1 },
+    { name: '__Host-GAPS', value: 'c', domain: 'accounts.google.com', path: '/', secure: true, httpOnly: true, expires: -1 },
+  ]);
+  const domainCookie = mapped.find((c) => c.name === 'SID') || {};
+  const hostCookie = mapped.find((c) => c.name === 'ACCOUNT_CHOOSER') || {};
+  const hostPrefixed = mapped.find((c) => c.name === '__Host-GAPS') || {};
+  results.push({
+    name: 'domain cookies keep their domain',
+    pass: domainCookie.domain === '.google.com',
+    detail: String(domainCookie.domain),
+  });
+  results.push({
+    name: 'host-only cookies stay host-only',
+    pass: !('domain' in hostCookie),
+    detail: 'domain' in hostCookie ? String(hostCookie.domain) : '(none)',
+  });
+  results.push({
+    name: '__Host- cookies carry no domain',
+    pass: !('domain' in hostPrefixed),
+    detail: 'domain' in hostPrefixed ? String(hostPrefixed.domain) : '(none)',
+  });
+
+  const scratch = require('electron').session.fromPartition('tmp-smoke-cookie-clear');
+  await scratch.cookies.set({
+    name: 'DUPE', value: '1', url: 'https://accounts.google.com/', domain: '.accounts.google.com',
+    path: '/', secure: true,
+  });
+  // Same name, host-only scope: the pair Chromium reports as "DUPE=1; DUPE=2".
+  await scratch.cookies.set({
+    name: 'DUPE', value: '2', url: 'https://accounts.google.com/', path: '/', secure: true,
+  });
+  const beforeClear = (await scratch.cookies.get({})).filter((c) => c.name === 'DUPE').length;
+  const clearedCount = await clearCookiesFor(scratch, ['https://accounts.google.com']);
+  const afterClear = (await scratch.cookies.get({})).filter((c) => c.name === 'DUPE').length;
+  results.push({
+    name: 'cookie clear removes every scope of a name',
+    pass: beforeClear === 2 && afterClear === 0,
+    detail: `before=${beforeClear} cleared=${clearedCount} left=${afterClear}`,
+  });
+
   // The app must never start Chrome by itself (it used to, for a cookie sync).
   // A background launch would show up as a listener on the Chrome debug port.
   const net = require('net');

@@ -242,6 +242,15 @@ Practical options:
 - Trade-off: the copied session then exists in two browsers, and Google may invalidate a
   session it sees used from both. If you get signed out, run **Sign in here → Finish sign-in**
   again — the helper profile stays signed in, so the second sync is one click.
+- The copy is **scope-faithful and replaces the old set**. Chrome distinguishes a host-only
+  cookie (`accounts.google.com`) from a domain cookie (`.accounts.google.com`); writing both
+  forms of the same name into one jar makes Chromium send `LSID=a; LSID=b`, and Google then
+  answers every sign-in attempt — including Drive's — with
+  *"We've detected a problem with your cookie settings"*
+  (`accounts.google.com/CookieMismatch`). So `toElectronCookies` keeps host-only cookies
+  host-only, and **Finish sign-in** clears the previous Google cookies (every scope of them)
+  before installing the new set. If you ever land on that Google error page, press
+  **Finish sign-in** once: the sync repairs the jar in place.
 - Password saving and autofill still work normally on other services — verified end-to-end
   against `github.com/login`, and in the local login fixture used by the screenshot harness.
 
