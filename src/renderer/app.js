@@ -99,7 +99,14 @@ const dom = {
 };
 
 const state = {
-  settings: { homepage: DEFAULT_HOMEPAGE, searchEngine: 'google', theme: 'light', openInChrome: true },
+  settings: {
+    homepage: DEFAULT_HOMEPAGE,
+    searchEngine: 'google',
+    theme: 'light',
+    openInChrome: true,
+    linkClickOpensNewTab: false,
+    googleSignInViaChrome: true,
+  },
   history: [],
   credentials: [],
   bookmarks: [],
@@ -119,6 +126,7 @@ const state = {
   signInDismissed: new Set(),
   signInWindowOpen: false,
   signInStatusPending: false,
+  googleSigninSites: new Map(), // origin -> { url, title }
 };
 
 const getTab = (id) => state.tabs.find((t) => t.id === id) || null;
@@ -597,11 +605,22 @@ function updateSignInBar(tab = activeTab()) {
       });
   }
 
+  const googlePage = !!tab && tab.kind === 'web' && GOOGLE_SIGNIN.test(tab.url || '');
+  // Third-party sites that render a Google sign-in button get the same bar:
+  // the helper Chrome opens the Google page and ReChrome returns to the site
+  // with the session afterwards.
+  const thirdParty =
+    !!tab &&
+    tab.kind === 'web' &&
+    !googlePage &&
+    state.settings.googleSignInViaChrome !== false &&
+    state.googleSigninSites.has(canonicalSiteKey(tab.url));
+
   const show =
     !!tab &&
     tab.kind === 'web' &&
-    !!state.settings.openInChrome &&
-    GOOGLE_SIGNIN.test(tab.url || '') &&
+    (googlePage || thirdParty) &&
+    state.settings.openInChrome !== false &&
     !state.signInDismissed.has(signInBarKey(tab));
 
   dom.infobar.hidden = !show;
@@ -612,9 +631,13 @@ function updateSignInBar(tab = activeTab()) {
 
 /** Wording depends on whether the helper window is already open. */
 function applySignInBarLabels() {
+  const tab = activeTab();
+  const onGooglePage = tab && GOOGLE_SIGNIN.test(tab.url || '');
   dom.infobarText.textContent = state.signInWindowOpen
-    ? 'Sign in the Chrome window, then click Finish sign-in — ReChrome takes the session over and the window closes.'
-    : 'Google blocks sign-in in this browser. Sign in through a Chrome window, then finish here to use the session in ReChrome.';
+    ? 'Sign in the Chrome window, then click Finish sign-in — ReChrome takes the session over and returns you here.'
+    : onGooglePage
+      ? 'Google blocks sign-in in this browser. Sign in through a Chrome window, then finish here to use the session in ReChrome.'
+      : 'This site offers Google sign-in, which ReChrome cannot complete itself. Sign in through a Chrome window, then finish here — the site will work in ReChrome afterwards.';
   dom.infobarSync.textContent = state.signInWindowOpen ? 'Finish sign-in' : 'Sign in here';
 }
 
@@ -637,11 +660,18 @@ async function openInChrome(url) {
  *      open. The user signs in there at their own pace.
  *   2. "Finish sign-in" → copies those cookies into ReChrome, reloads the tab
  *      and closes the helper window.
+ *
+ * `googleUrl` defaults to the current tab's URL; it may be the button URL of a
+ * third-party "Sign in with Google" flow, which the helper Chrome opens where
+ * the user was. The main process remembers the origin of the Google sign-in
+ * page and reopens the originating third-party tab after a successful sync.
  */
-async function signInHere() {
+async function signInHere(googleUrl) {
   const syncBtn = dom.infobarSync;
   const tab = activeTab();
-  const url = tab && /^https?:/i.test(tab.url || '') ? tab.url : 'https://accounts.google.com/';
+  const url =
+    googleUrl ||
+    (tab && /^https?:/i.test(tab.url || '') ? tab.url : 'https://accounts.google.com/');
 
   syncBtn.disabled = true;
   const label = syncBtn.textContent;
@@ -651,8 +681,24 @@ async function signInHere() {
       const result = await api.signinSync();
       if (result && result.ok && result.signedIn) {
         state.signInWindowOpen = false;
-        if (tab && tab.webview) tab.webview.reload();
         dismissSignInBar();
+        // Back to the site the Google flow started from (third-party "Sign in
+        // with Google" or a plain Google page), reloaded so it picks up the
+        // session; otherwise just refresh whatever tab we are on.
+        const returnTo = result.returnTo;
+        let landed = false;
+        if (returnTo && /^https?:/i.test(returnTo)) {
+          for (const candidate of state.tabs) {
+            if (candidate.kind !== 'web') continue;
+            if (canonicalSiteKey(candidate.url) === canonicalSiteKey(returnTo)) {
+              if (candidate.webview) candidate.webview.reload();
+              landed = true;
+              break;
+            }
+          }
+          if (!landed) openLaunchTarget(returnTo);
+        }
+        if (!landed && tab && tab.webview) tab.webview.reload();
         toast(`Signed in — ${result.synced} Google cookies copied from Chrome`);
       } else if (result && result.ok) {
         toast('Not signed in yet — finish signing in the Chrome window, then click again');
@@ -675,6 +721,79 @@ async function signInHere() {
     syncBtn.disabled = false;
     syncBtn.textContent = state.signInWindowOpen ? 'Finish sign-in' : label;
     updateSignInBar();
+  }
+}
+
+/**
+ * Start the Google session helper from anywhere (the ⋮ menu): open the sign-in
+ * page in the helper Chrome and, when it succeeds, return the user to the
+ * third-party site that offered "Sign in with Google".
+ */
+async function signInViaChrome(googleUrl) {
+  if (!state.settings.googleSignInViaChrome) {
+    toast('Sign in through Chrome is off in Settings');
+    return;
+  }
+  const result = await api.signinOpen(googleUrl || 'https://accounts.google.com/');
+  if (result && result.ok) {
+    state.signInWindowOpen = true;
+    toast('Sign in the Chrome window — ReChrome finishes the sign-in for you');
+  } else {
+    toast('Could not open Google Chrome');
+  }
+}
+
+/* ---------------------------------------------------- Google sign-in menu */
+
+/**
+ * The ⋮ menu grows a "Sign in with Google on <site>" entry for every open tab
+ * whose page rendered a Google sign-in button (plus the last such site seen
+ * in this session). Choosing one opens the sign-in helper Chrome at that
+ * button's URL; after the session sync ReChrome returns to the site.
+ */
+function refreshGoogleSigninMenu() {
+  const host = dom.menu.querySelector('.google-signin-host');
+  if (!host) return;
+
+  const entries = [];
+  const seen = new Set();
+  for (const tab of state.tabs) {
+    if (tab.kind !== 'web') continue;
+    const site = state.googleSigninSites.get(canonicalSiteKey(tab.url));
+    if (!site || seen.has(site.origin)) continue;
+    seen.add(site.origin);
+    entries.push(site);
+  }
+
+  const last = state.lastGoogleSignin;
+  if (last && last.origin && !seen.has(last.origin)) entries.unshift(last);
+
+  host.replaceChildren();
+  if (!entries.length) {
+    host.hidden = true;
+    return;
+  }
+
+  const sep = h('div', { class: 'menu-separator' });
+  host.append(sep);
+  for (const entry of entries.slice(0, 5)) {
+    const item = h('button', { class: 'menu-item', title: entry.title || entry.origin });
+    item.append(icon('globe'), `Sign in with Google on ${entry.title || hostOf(entry.url || entry.origin)}`);
+    item.addEventListener('click', () => {
+      toggleMenu(false);
+      signInViaChrome(entry.url);
+    });
+    host.append(item);
+  }
+  host.hidden = false;
+}
+
+/** Origin part of a URL, for matching remembered sites against open tabs. */
+function canonicalSiteKey(url) {
+  try {
+    return new URL(url).origin;
+  } catch (_) {
+    return String(url || '');
   }
 }
 
@@ -1425,6 +1544,30 @@ function renderSettingsPage() {
     return toggle;
   }
 
+  function linkNewTabToggle() {
+    const toggle = h('div', {
+      class: `switch ${state.settings.linkClickOpensNewTab ? 'on' : ''}`,
+      role: 'switch',
+      tabindex: '0',
+      title: 'Toggle opening links in a new tab',
+    });
+    const toggleLinkMode = async () => {
+      const next = !state.settings.linkClickOpensNewTab;
+      state.settings = await api.settings.update({ linkClickOpensNewTab: next });
+      toggle.className = `switch ${next ? 'on' : ''}`;
+      api.settings.linkMode(next);
+      toast(next ? 'Links will open in a new tab' : 'Links will open in the current tab');
+    };
+    toggle.addEventListener('click', toggleLinkMode);
+    toggle.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        toggleLinkMode();
+      }
+    });
+    return toggle;
+  }
+
   const clearData = async () => {
     if (!window.confirm('Clear browsing history?')) return;
     await api.history.clear();
@@ -1479,11 +1622,26 @@ function renderSettingsPage() {
         h(
           'div',
           {},
-          h('div', { class: 'setting-label', text: 'Open Google sign-in in Chrome' }),
+          h('div', { class: 'setting-label', text: 'Open links in a new tab' }),
           h(
             'div',
             { class: 'setting-hint' },
-            'Google blocks account sign-in from ReChrome. When on, a bar on Google sign-in pages lets you continue in Google Chrome.'
+            'Clicking a link normally replaces the current tab. Turn this on to open links in a new tab, like a traditional browser. Ctrl+click always opens a new tab.'
+          )
+        ),
+        h('div', { class: 'setting-control' }, linkNewTabToggle())
+      ),
+      h(
+        'div',
+        { class: 'setting' },
+        h(
+          'div',
+          {},
+          h('div', { class: 'setting-label', text: 'Google sign-in through Chrome' }),
+          h(
+            'div',
+            { class: 'setting-hint' },
+            'Google blocks account sign-in from ReChrome, including "Sign in with Google" on other websites. When on, ReChrome opens the sign-in in a Chrome window and copies the session back, so both Google logins and third-party Google sign-ins work.'
           )
         ),
         h('div', { class: 'setting-control' }, openChromeToggle())
@@ -1556,6 +1714,22 @@ async function handlePageMessage(tab, payload) {
     if (await api.creds.isNever(origin)) return;
 
     showSaveBubble({ origin, username, password });
+    return;
+  }
+
+  if (payload.type === 'google-signin') {
+    // A page renders a "Sign in with Google" button: remember it so the infobar
+    // and the ⋮ menu can offer the Chrome sign-in helper for it.
+    const { origin, url } = payload;
+    if (!origin || !/^https?:/i.test(url || '')) return;
+    if (state.googleSigninSites.has(origin)) return;
+    const site = { origin, url, title: tab.title || hostOf(origin) };
+    state.googleSigninSites.set(origin, site);
+    state.lastGoogleSignin = site;
+    refreshGoogleSigninMenu();
+    // The current tab may already be on this site — refresh its bar too.
+    const current = activeTab();
+    if (current && current.id === tab.id) updateSignInBar(current);
   }
 }
 
@@ -1869,6 +2043,9 @@ async function init() {
   }
 
   state.settings = { ...state.settings, ...((boot && boot.settings) || {}) };
+  if (state.settings.openInChrome === undefined) state.settings.openInChrome = true;
+  if (state.settings.linkClickOpensNewTab === undefined) state.settings.linkClickOpensNewTab = false;
+  if (state.settings.googleSignInViaChrome === undefined) state.settings.googleSignInViaChrome = true;
   state.history = (boot && boot.history) || [];
   state.credentials = (boot && boot.credentials) || [];
   state.bookmarks = (boot && boot.bookmarks) || [];

@@ -18,6 +18,29 @@ saved passwords, a configurable homepage and a browsable history — nothing els
 
 ## Features
 
+**Clicking links**
+- A plain left-click on a link opens it in the **current tab** — like a normal
+  browser tab bar. Ctrl+click still opens a new tab (and so does middle-click).
+- **Settings → General → Open links in a new tab** flips the default to opening
+  every plain click in a new tab instead.
+- `mailto:`, `tel:`, download links, `javascript:` handlers and same-page anchors
+  keep their normal behavior; `target="_blank"` links open in a new tab as before.
+
+**Google sign-in, including "Sign in with Google" on other sites**
+- Google refuses account sign-in from Electron-based browsers, both on
+  `accounts.google.com` itself and on third-party sites whose "Sign in with
+  Google" button runs the same Google Identity flow.
+- On any such page, a bar offers **Sign in here**: ReChrome opens the sign-in in a
+  *helper* Google Chrome window it owns, you sign in there, then **Finish sign-in**
+  copies the session cookies into ReChrome and closes the window. The third-party
+  site you started from is reloaded with the session, so its login works — and
+  stays signed in across restarts.
+- The ⋮ menu also lists every open page that renders a Google sign-in button
+  ("Sign in with Google on example.com"), plus the last one you used, so you can
+  start the flow from the menu at any time.
+- The whole feature can be switched off in **Settings → General → Google sign-in
+  through Chrome**.
+
 **Password storing**
 - Detects sign-in forms, and when one is submitted offers a Chrome-style *“Save password?”*
   bubble with **Save / Never / dismiss**.
@@ -106,7 +129,8 @@ One JSON file in the Electron `userData` directory (e.g.
 ```jsonc
 {
   "settings":    { "homepage": "https://www.google.com/", "searchEngine": "google",
-                   "theme": "light", "savePasswords": true },
+                   "theme": "light", "savePasswords": true, "linkClickOpensNewTab": false,
+                   "googleSignInViaChrome": true },
   "history":     [ { "id", "url", "title", "favicon", "time", "visits" } ],
   "credentials": [ { "id", "origin", "username", "secret", "method", "createdAt" } ],
   "neverSave":   [ "https://example.com" ],
@@ -123,10 +147,12 @@ normal Chromium profile under `Partitions/rechrome` because pages run in a
 ```
 src/
   main.js              Electron main process: frameless window, IPC, shortcuts,
-                       popups -> new tab, permission policy
+                       popups -> new tab, permission policy, sign-in helper
   preload.js           contextBridge API for the browser UI (no node in the UI)
   webview-preload.js   injected into pages: login-form detection, autofill,
-                       credential capture (isolated world, sandboxed)
+                       credential capture, link-click handling, Google
+                       sign-in-button detection (isolated world, sandboxed)
+  cdp.js               raw-WebSocket CDP client for the helper Chrome sync
   store.js             JSON persistence, history/bookmarks, safeStorage crypto
   renderer/
     index.html         Chrome-like chrome: tab strip, toolbar, omnibox, menu
@@ -189,17 +215,23 @@ supports a known list of browsers for account sign-in.
 
 Practical options:
 
-- **Sign in here** (the bar that appears on `accounts.google.com` / `accounts.youtube.com`):
+- **Sign in here** (the bar that appears on `accounts.google.com` / `accounts.youtube.com`,
+  and on third-party pages that render a "Sign in with Google" button):
   ReChrome opens the sign-in page in a *helper* Google Chrome window it owns
   (`%APPDATA%\ReChrome\chrome-sync-profile`, debug port 9223). The window stays open while
   you sign in — nothing closes it. Then press **Finish sign-in** (the same button, relabelled):
-  ReChrome copies the Google session cookies into its own session, reloads the tab and closes
-  the helper window. The session then persists in ReChrome across restarts.
+  ReChrome copies the Google session cookies into its own session, closes the helper window
+  and returns you to the site you started from (reloaded, so it picks up the session). The
+  session then persists in ReChrome across restarts, which is what makes "Sign in with
+  Google" on third-party sites work: their buttons read the same `.google.com` session
+  cookies (APISID/SAPISID/SSID/LSID) that were copied over.
+- The ⋮ menu lists every open page with a Google sign-in button ("Sign in with Google on
+  example.com") plus the last one you used, so the flow can be started from anywhere.
 - **Open in Chrome** on the same bar opens the page in your everyday Chrome profile and copies
   nothing — handy when you only want to be signed in there. The ⋮ menu item does the same.
 - Nothing runs on its own: ReChrome never starts Chrome at launch or in the background, and no
   cookies are copied unless you press **Finish sign-in**. The whole feature can be switched off
-  in **Settings → General → Open Google sign-in in Chrome**.
+  in **Settings → General → Google sign-in through Chrome**.
 - Why a helper profile instead of your real one: Chrome 136+ ignores
   `--remote-debugging-port` on the default profile, and since Chrome 127 cookie values are
   **App-Bound Encrypted** (`v20` keys, see `os_crypt.app_bound_encrypted_key` in
@@ -227,4 +259,3 @@ set SCENARIO=google && npx electron scripts/dev-capture.js
   answers those as Chrome does.
 - The browser has no extensions, sync, profiles or download manager — it is deliberately
   minimal.
-- ReChrome currently does not support "Sign in with Google" option.

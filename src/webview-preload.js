@@ -239,11 +239,101 @@ document.addEventListener(
   true
 );
 
+/* ---------------------------------------------------------- link clicks */
+
+/**
+ * Chromium in an Electron webview does not open http(s) links itself — the
+ * click surfaces as a "new window" request that the app denies (or, without
+ * ctrl, does nothing). Intercept plain left-clicks here so a link behaves the
+ * way the user expects:
+ *   - plain click    → navigate the current tab, or a new tab when the
+ *                      "Open links in a new tab" setting is on
+ *   - ctrl/meta click → new tab (unchanged, handled by the app anyway)
+ *   - middle/shift    → left to Chromium (new tab / new window)
+ * Only plain http(s) anchors in the same document are touched; javascript:,
+ * mailto:, tel: and download links keep their own behavior.
+ */
+let linkClickOpensNewTab = false;
+ipcRenderer.on('rechrome:link-mode', (_event, value) => {
+  linkClickOpensNewTab = !!value;
+});
+
+function linkClickTarget(event) {
+  if (event.defaultPrevented || event.button !== 0) return null;
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return null;
+  const anchor = event.target && event.target.closest ? event.target.closest('a[href]') : null;
+  if (!anchor) return null;
+  const href = anchor.getAttribute('href') || '';
+  if (!/^https?:/i.test(href)) return null; // javascript:, mailto:, tel:, data:, file:, fragments…
+  if (anchor.getAttribute('target') === '_blank') return null; // app already routes these to a tab
+  if (anchor.hasAttribute('download')) return null;
+  const absolute = new URL(href, location.href).href;
+  return { absolute, inNewTab: linkClickOpensNewTab };
+}
+
+document.addEventListener(
+  'click',
+  (event) => {
+    const target = linkClickTarget(event);
+    if (!target) return;
+    event.preventDefault();
+    try {
+      ipcRenderer.send('rechrome:navigate', target.absolute, target.inNewTab);
+    } catch (_) {
+      // Fallback for contexts without host IPC: navigate in place.
+      location.href = target.absolute;
+    }
+  },
+  true
+);
+
+/* ----------------------------------------------------- Google sign-in UI */
+
+/**
+ * Report pages that render a Google "Sign in with Google" button, so the app
+ * can offer the Chrome sign-in helper on them. The button is Google Identity's
+ * `<g_id_signin>` element or a link to accounts.google.com; the app needs the
+ * button's own URL (to open the helper where the flow started), never page
+ * content. Reported at most once per origin per page load.
+ */
+let googleSigninReported = false;
+let googleSigninTimer = null;
+
+function reportGoogleSignin() {
+  if (!isHttp || googleSigninReported) return;
+  let url = '';
+  const element = document.querySelector('g_id_signin, [data-client_id]');
+  if (element) {
+    url = element.getAttribute('data-client_id') || '';
+    if (url) url = `https://accounts.google.com/gsi/button?client_id=${encodeURIComponent(url)}`;
+  }
+  if (!url) {
+    const anchor = document.querySelector('a[href*="accounts.google.com"], iframe[src*="accounts.google.com"]');
+    if (anchor) url = anchor.getAttribute('href') || anchor.getAttribute('src') || '';
+  }
+  if (!url) return;
+  try {
+    url = new URL(url, location.href).href;
+  } catch (_) {
+    return;
+  }
+  googleSigninReported = true;
+  if (googleSigninTimer) clearTimeout(googleSigninTimer);
+  send({ type: 'google-signin', origin: location.origin, url });
+}
+
+window.addEventListener('load', () => {
+  googleSigninTimer = setTimeout(reportGoogleSignin, 800);
+}, { once: true });
+
 /* ------------------------------------------------------------------- scan */
 
 function scheduleScan() {
   if (scheduleScan.timer) clearTimeout(scheduleScan.timer);
-  scheduleScan.timer = setTimeout(() => reportForm('detected'), 350);
+  scheduleScan.timer = setTimeout(() => {
+    reportForm('detected');
+    reportGoogleSignin();
+  }, 350);
 }
 
 document.addEventListener('DOMContentLoaded', () => reportForm('ready'), { once: true });
@@ -252,6 +342,20 @@ document.addEventListener('focusin', (event) => {
   if (event.target && event.target.type === 'password') reportForm('focus');
 }, true);
 reportForm('ready');
+
+/* ------------------------------------------------------------- link mode */
+
+// Ask the app for the current "Open links in a new tab" value once this page
+// has its own webContents to answer. The app replies with 'rechrome:link-mode'.
+try {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => send({ type: 'link-mode-request' }), { once: true });
+  } else {
+    send({ type: 'link-mode-request' });
+  }
+} catch (_) {
+  /* ignore */
+}
 
 try {
   const observer = new MutationObserver(scheduleScan);

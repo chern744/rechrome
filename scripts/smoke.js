@@ -141,6 +141,13 @@ const SCRIPT = `
   check('automatic cookie hand-off is gone', typeof handoffSessionToChrome === 'undefined');
   check('cdp status never reports a launch', status && status.launched === false, JSON.stringify(status));
 
+  /* --- link click setting ------------------------------------------------ */
+  check('linkClickOpensNewTab setting exists', 'linkClickOpensNewTab' in state.settings, JSON.stringify(state.settings.linkClickOpensNewTab));
+  const updated = await window.rechrome.settings.update({ linkClickOpensNewTab: true });
+  check('linkClickOpensNewTab can be saved', updated && updated.linkClickOpensNewTab === true, JSON.stringify(updated.linkClickOpensNewTab));
+  await window.rechrome.settings.update({ linkClickOpensNewTab: false });
+  check('googleSignInViaChrome setting exists', 'googleSignInViaChrome' in state.settings, JSON.stringify(state.settings.googleSignInViaChrome));
+
   return results;
 })();
 `;

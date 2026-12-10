@@ -31,6 +31,8 @@ const DEFAULTS = {
     theme: 'light',
     savePasswords: true,
     openInChrome: true,
+    linkClickOpensNewTab: false,
+    googleSignInViaChrome: true,
   },
   history: [],
   credentials: [],

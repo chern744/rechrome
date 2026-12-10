@@ -253,6 +253,10 @@ const SIGNIN_COOKIE_URLS = [
  *
  * Step 2 (signin:sync) copies those cookies into the app's session and closes
  * the helper Chrome. Nothing is copied automatically and nothing runs at startup.
+ *
+ * The same helper serves every Google login on the web: the copied cookies
+ * cover `.google.com`, so a third-party site that offers "Sign in with Google"
+ * (Google Identity / Accounts for SSO) accepts the session afterwards too.
  */
 async function openSignInWindow(url) {
   await cdpSync.ensureStarted();
@@ -265,20 +269,41 @@ async function signInWindowOpen() {
   return !!(await cdpSync.probe());
 }
 
-/** Cookies that only exist once a Google account session is established. */
-const AUTH_COOKIE_NAMES = new Set([
-  'SID',
-  'HSID',
-  'SSID',
-  'APISID',
-  'SAPISID',
-  '__Secure-1PSID',
-  '__Secure-3PSID',
-  '__Secure-1PAPISID',
-  '__Secure-3PAPISID',
-]);
+/**
+ * Google Identity services: sites with a "Sign in with Google" button embed
+ * this frame and post back to the origin. The SSO session it reads is the
+ * `.google.com` cookie set (APISID/SAPISID/SSID/LSID/SOAP), which the sign-in
+ * sync already copies into the app's session — so once the user is signed in,
+ * these sites work without extra copying. The button may still render an
+ * embedded prompt for consent; that part cannot be faked from outside Google.
+ */
+const GOOGLE_IDENTITY_HOSTS = /(^|\.)accounts\.google\.com$|(^|\.)google\.com$|(^|\.)googleusercontent\.com$/i;
 
-/** Copy the helper Chrome's Google cookies into the app session. */
+const GOOGLE_LOGIN_HINT = /accounts\.google\.com\/sign-in|signin\/v2|accounts\.google\.com\/login/i;
+
+function googleLoginHintFromUrl(url) {
+  try {
+    const parsed = new URL(url);
+    if (!GOOGLE_IDENTITY_HOSTS.test(parsed.hostname)) return null;
+    return GOOGLE_LOGIN_HINT.test(parsed.pathname) || GOOGLE_LOGIN_HINT.test(parsed.search) ? parsed.origin : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * When a tab lands on a Google sign-in URL, remember its origin: the site the
+ * user clicked "Sign in with Google" on. After the session sync ReChrome sends
+ * that origin back to the UI, which reloads the originating tab so it picks up
+ * the new SSO cookies.
+ */
+const lastGoogleLoginOrigin = { origin: null };
+
+/**
+ * Finish the sign-in helper flow for whatever Google URL the user was on:
+ * copies the session, then tells the UI to send the originating third-party
+ * page back so it can reload with the new session.
+ */
 async function finishSignInSync() {
   const cookies = await cdpSync.getCookies(SIGNIN_COOKIE_URLS);
   const signedIn = cookies.some((c) => c && AUTH_COOKIE_NAMES.has(c.name));
@@ -295,10 +320,25 @@ async function finishSignInSync() {
   // instance ReChrome launched is closed — a user-owned debug Chrome is reused,
   // never killed.
   cdpSync.stop();
-  return { ok: true, signedIn: true, synced };
+  return { ok: true, signedIn: true, synced, returnTo: lastGoogleLoginOrigin.origin };
 }
 
-/** Install Google sign-in cookies into the app's session; returns the count. */
+/** Cookies that only exist once a Google account session is established. */
+const AUTH_COOKIE_NAMES = new Set([
+  'SID',
+  'HSID',
+  'SSID',
+  'APISID',
+  'SAPISID',
+  '__Secure-1PSID',
+  '__Secure-3PSID',
+  '__Secure-1PAPISID',
+  '__Secure-3PAPISID',
+]);
+
+/**
+ * Copy the helper Chrome's Google cookies into the app session.
+ */
 async function copyCookiesToApp(cookies) {
   const target = appSession();
   const mapped = cdp.toElectronCookies(cookies);
@@ -529,6 +569,15 @@ function registerSessionHandlers() {
     target.setPermissionRequestHandler((_wc, permission, callback) => {
       callback(allowedPermissions.has(permission));
     });
+    // Remember where a "Sign in with Google" flow started, so the sync can
+    // send the user back to that site afterwards. Sessions have no
+    // webContents of their own; watch every page that navigates in them.
+    target.on('web-contents-created', (_event, contents) => {
+      contents.on('did-navigate', (_navEvent, url) => {
+        const origin = googleLoginHintFromUrl(url);
+        if (origin) lastGoogleLoginOrigin.origin = origin;
+      });
+    });
   };
 
   applyTo(session.defaultSession);
@@ -557,6 +606,30 @@ function registerIpc() {
   /* settings */
   ipcMain.handle('settings:get', () => store.getSettings());
   ipcMain.handle('settings:update', (_e, patch) => store.updateSettings(patch || {}));
+
+  /**
+   * "Open links in a new tab" changes must reach every open page (the
+   * page-facing preload caches the flag).
+   */
+  ipcMain.on('settings:link-mode', (_e, openInNewTab) => {
+    const value = !!openInNewTab;
+    for (const contents of session.fromPartition('persist:rechrome').getAllWebContents()) {
+      try {
+        if (contents && !contents.isDestroyed()) contents.send('rechrome:link-mode', value);
+      } catch (_) {
+        /* closed frame */
+      }
+    }
+  });
+
+  /** A page just became ready and wants the current link-click mode. */
+  ipcMain.on('rechrome:link-mode-request', (event) => {
+    try {
+      event.sender.send('rechrome:link-mode', !!store.getSettings().linkClickOpensNewTab);
+    } catch (_) {
+      /* ignore */
+    }
+  });
 
   /**
    * The UI pulls the files/links this process was started with once its tab
@@ -611,6 +684,26 @@ function registerIpc() {
   });
   ipcMain.on('win:close', () => mainWindow && mainWindow.close());
   ipcMain.handle('win:is-maximized', () => !!mainWindow && mainWindow.isMaximized());
+
+  /**
+   * A page asked to navigate itself (a "Sign in with Google" button, a form
+   * submit that leaves the page). Routed to the renderer, which decides
+   * same-tab vs new-tab according to the "Open links in a new tab" setting.
+   */
+  ipcMain.on('rechrome:navigate', (event, url, openInNewTab) => {
+    const href = String(url || '');
+    if (!/^https?:/i.test(href)) return;
+    if (openInNewTab) {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('rechrome:open-tab', href);
+      return;
+    }
+    // Same-tab: let the page that asked navigate itself.
+    try {
+      if (event.sender && !event.sender.isDestroyed()) event.sender.loadURL(href);
+    } catch (_) {
+      /* ignore */
+    }
+  });
 
   /* misc */
   ipcMain.handle('app:open-external', (_e, url) => {
@@ -668,6 +761,8 @@ function registerIpc() {
    *   signin:open   → open the sign-in page in it (the window stays open)
    *   signin:sync   → copy its cookies into the app session, then close it
    * Nothing runs at startup and nothing is copied without the user asking.
+   * The sync result also carries `returnTo`: the origin of the site the user
+   * started the Google flow from, which the UI reloads afterwards.
    */
   ipcMain.handle('signin:status', async () => ({ windowOpen: await signInWindowOpen() }));
 
@@ -743,6 +838,13 @@ app.whenReady().then(() => {
       }
       return { action: 'deny' };
     });
+
+    // Plain left-clicks on links: Electron does not navigate webviews on its
+    // own (a link click would spawn a window we then deny), which left links
+    // dead unless the user ctrl+clicked. The page-facing preload intercepts
+    // them: plain click navigates the current tab (or opens a new tab, per the
+    // "Open links in a new tab" setting); ctrl/middle/shift clicks keep
+    // Chromium's own behavior (new tab).
   });
 
   createWindow();

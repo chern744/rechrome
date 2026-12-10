@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('rechrome', {
   settings: {
     get: () => ipcRenderer.invoke('settings:get'),
     update: (patch) => ipcRenderer.invoke('settings:update', patch),
+    linkMode: (openInNewTab) => ipcRenderer.send('settings:link-mode', !!openInNewTab),
   },
 
   history: {
@@ -67,10 +68,15 @@ contextBridge.exposeInMainWorld('rechrome', {
    *   signinOpen(url) → shows the sign-in page in a helper Chrome that stays open
    *   signinSync()    → copies its Google cookies into ReChrome, closes it
    * Returns { ok, synced, reason?, windowOpen? }.
+   *
+   * `signinGoogleOrigins()` lists the origins of open pages that render a
+   * "Sign in with Google" button, so the helper can be offered on third-party
+   * sites too; after a successful sync the originating page is reopened.
    */
   signinStatus: () => ipcRenderer.invoke('signin:status'),
   signinOpen: (url) => ipcRenderer.invoke('signin:open', url),
   signinSync: () => ipcRenderer.invoke('signin:sync'),
+  signinGoogleOrigins: () => ipcRenderer.invoke('signin:google-origins'),
 
   quit: () => ipcRenderer.send('app:quit'),
   version: () => ipcRenderer.invoke('app:version'),
