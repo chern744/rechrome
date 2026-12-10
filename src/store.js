@@ -33,6 +33,7 @@ const DEFAULTS = {
     openInChrome: true,
     linkClickOpensNewTab: false,
     googleSignInViaChrome: true,
+    allowPopups: true,
   },
   history: [],
   credentials: [],

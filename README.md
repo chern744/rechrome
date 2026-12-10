@@ -26,6 +26,14 @@ saved passwords, a configurable homepage and a browsable history — nothing els
 - `mailto:`, `tel:`, download links, `javascript:` handlers and same-page anchors
   keep their normal behavior; `target="_blank"` links open in a new tab as before.
 
+**Popups**
+- Sites may open popup windows, which is what popup-based sign-in such as "Sign in
+  with Google" on other sites needs. A `window.open(url, name, features)` popup
+  becomes a real child window in the same session, so it is signed in wherever
+  ReChrome is, and it can pass its result back to the page that opened it.
+- `target="_blank"` and ctrl+click still open a tab rather than a window, and
+  **Settings → General → Allow popups** turns popups off completely.
+
 **Google sign-in, including "Sign in with Google" on other sites**
 - Google refuses account sign-in from Electron-based browsers, both on
   `accounts.google.com` itself and on third-party sites whose "Sign in with
@@ -130,7 +138,7 @@ One JSON file in the Electron `userData` directory (e.g.
 {
   "settings":    { "homepage": "https://www.google.com/", "searchEngine": "google",
                    "theme": "light", "savePasswords": true, "linkClickOpensNewTab": false,
-                   "googleSignInViaChrome": true },
+                   "googleSignInViaChrome": true, "allowPopups": true },
   "history":     [ { "id", "url", "title", "favicon", "time", "visits" } ],
   "credentials": [ { "id", "origin", "username", "secret", "method", "createdAt" } ],
   "neverSave":   [ "https://example.com" ],
@@ -259,6 +267,20 @@ Reproduce the diagnosis with:
 ```bash
 set SCENARIO=google && npx electron scripts/dev-capture.js
 ```
+
+### Popups
+
+- Pages can open popups. A scripted popup — `window.open(url, name, features)`, which is what
+  "Sign in with Google" and other OAuth flows use — becomes a real child window sized from the
+  page's own features (500×640 by default) in the same session, so it is signed in wherever
+  ReChrome is, and it can hand its result back to the opener through `window.opener`.
+  `target="_blank"` and ctrl+click still open a tab instead, and non-`http(s)` targets are
+  dropped.
+- **Settings → General → Allow popups** turns this off; `window.open` then returns `null` and
+  sites that depend on a popup say so themselves (Desmos, for instance, prints "Login window
+  blocked"). There is no per-site list and no blocked-popup bubble.
+- Popups share the window's session but not its tab strip: they do not appear as tabs, and they
+  close with the main window.
 
 ### Other limits
 

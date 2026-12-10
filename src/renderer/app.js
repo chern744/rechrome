@@ -106,6 +106,7 @@ const state = {
     openInChrome: true,
     linkClickOpensNewTab: false,
     googleSignInViaChrome: true,
+    allowPopups: true,
   },
   history: [],
   credentials: [],
@@ -381,6 +382,11 @@ function buildWebview(tab, url) {
   const wv = document.createElement('webview');
   wv.className = 'webview';
   wv.setAttribute('partition', 'persist:rechrome');
+  // Without this the guest cannot call window.open at all, which is what left
+  // popup-based sign-in ("Login window blocked... allow popups") stuck. The main
+  // process still decides what a popup becomes, and drops it when the
+  // "Allow popups" setting is off.
+  wv.setAttribute('allowpopups', '');
   if (state.preloadUrl) wv.setAttribute('preload', state.preloadUrl);
   wv.setAttribute('src', url);
   wv.dataset.tab = tab.id;
@@ -1568,6 +1574,29 @@ function renderSettingsPage() {
     return toggle;
   }
 
+  function popupToggle() {
+    const toggle = h('div', {
+      class: `switch ${state.settings.allowPopups !== false ? 'on' : ''}`,
+      role: 'switch',
+      tabindex: '0',
+      title: 'Toggle allowing popups',
+    });
+    const togglePopups = async () => {
+      const next = !(state.settings.allowPopups !== false);
+      state.settings = await api.settings.update({ allowPopups: next });
+      toggle.className = `switch ${next ? 'on' : ''}`;
+      toast(next ? 'Popups allowed' : 'Popups blocked');
+    };
+    toggle.addEventListener('click', togglePopups);
+    toggle.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        togglePopups();
+      }
+    });
+    return toggle;
+  }
+
   const clearData = async () => {
     if (!window.confirm('Clear browsing history?')) return;
     await api.history.clear();
@@ -1630,6 +1659,21 @@ function renderSettingsPage() {
           )
         ),
         h('div', { class: 'setting-control' }, linkNewTabToggle())
+      ),
+      h(
+        'div',
+        { class: 'setting' },
+        h(
+          'div',
+          {},
+          h('div', { class: 'setting-label', text: 'Allow popups' }),
+          h(
+            'div',
+            { class: 'setting-hint' },
+            'Lets sites open popup windows — needed by popup-based sign-in such as "Sign in with Google". A popup opens in its own window and can still hand its result back to the page that opened it. Turn this off to block them; links that would open a new tab still do.'
+          )
+        ),
+        h('div', { class: 'setting-control' }, popupToggle())
       ),
       h(
         'div',
@@ -2046,6 +2090,7 @@ async function init() {
   if (state.settings.openInChrome === undefined) state.settings.openInChrome = true;
   if (state.settings.linkClickOpensNewTab === undefined) state.settings.linkClickOpensNewTab = false;
   if (state.settings.googleSignInViaChrome === undefined) state.settings.googleSignInViaChrome = true;
+  if (state.settings.allowPopups === undefined) state.settings.allowPopups = true;
   state.history = (boot && boot.history) || [];
   state.credentials = (boot && boot.credentials) || [];
   state.bookmarks = (boot && boot.bookmarks) || [];

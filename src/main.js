@@ -121,6 +121,88 @@ function focusMainWindow() {
   mainWindow.focus();
 }
 
+/* ------------------------------------------------------------- popups */
+
+/** Every popup window a page opened, so they can be cleaned up with the app. */
+const popupWindows = new Set();
+
+/** `width=500,height=640,left=10` → `{ width: '500', height: '640', left: '10' }`. */
+function parseWindowFeatures(features) {
+  const out = {};
+  for (const part of String(features || '').split(',')) {
+    const [rawKey, rawValue] = part.split('=');
+    const key = rawKey && rawKey.trim().toLowerCase();
+    if (!key) continue;
+    out[key] = rawValue === undefined ? true : rawValue.trim();
+  }
+  return out;
+}
+
+/**
+ * Window options for a scripted popup (`window.open(url, name, features)`).
+ *
+ * Sign-in popups — Google Identity's included — refuse to run in a tab because
+ * they finish by calling `window.opener.postMessage(...)`. A real child window
+ * keeps that link, so the page that opened it receives the result.
+ *
+ * The size comes from the page's own features where it asked for one; Chrome's
+ * defaults otherwise. The frame is native so the window can be moved and closed
+ * like any other.
+ */
+function popupWindowOptions(features) {
+  const opts = parseWindowFeatures(features);
+  const size = (value, fallback, min, max) => {
+    const n = parseInt(value, 10);
+    return Number.isFinite(n) ? Math.min(Math.max(n, min), max) : fallback;
+  };
+  const theme = store.getSettings().theme;
+  return {
+    width: size(opts.width, 500, 320, 1600),
+    height: size(opts.height, 640, 240, 1200),
+    minWidth: 320,
+    minHeight: 240,
+    frame: true,
+    autoHideMenuBar: true,
+    title: 'ReChrome',
+    backgroundColor: theme === 'dark' ? '#202124' : '#ffffff',
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      spellcheck: true,
+    },
+  };
+}
+
+/**
+ * Decide what a page's `window.open` / `target="_blank"` becomes.
+ *
+ *   - a scripted popup (window features, or a shift+clicked link) opens a real
+ *     child window, so popup-based sign-in flows can hand their result back to
+ *     the opener through `window.opener`
+ *   - a plain `target="_blank"` or ctrl+click stays a tab, as before
+ *   - `javascript:`, `file:` and friends are dropped
+ *
+ * Turning "Allow popups" off keeps the tab behaviour and drops real popups.
+ */
+function handleWindowOpen({ url, disposition, features }) {
+  const target = String(url || '');
+  const isWeb = /^https?:/i.test(target);
+  const isBlank = /^about:blank$/i.test(target);
+  if (!isWeb && !isBlank) return { action: 'deny' };
+
+  const wantsPopup = !!(features && String(features).trim()) || disposition === 'new-window';
+  const allowed = store.getSettings().allowPopups !== false;
+
+  if (wantsPopup && allowed) {
+    return { action: 'allow', overrideBrowserWindowOptions: popupWindowOptions(features) };
+  }
+  if (isWeb && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('rechrome:open-tab', target);
+  }
+  return { action: 'deny' };
+}
+
 function queueLaunchTargets(targets) {
   if (!targets || !targets.length) return;
   if (!launchListenersReady || !mainWindow || mainWindow.isDestroyed()) {
@@ -520,6 +602,12 @@ function createWindow() {
   mainWindow.on('enter-full-screen', emitMaximized);
   mainWindow.on('leave-full-screen', emitMaximized);
   mainWindow.on('closed', () => {
+    // Popups belong to a page in this window; leaving them behind would keep a
+    // browser process alive after the last tab is gone.
+    for (const popup of popupWindows) {
+      if (!popup.isDestroyed()) popup.close();
+    }
+    popupWindows.clear();
     mainWindow = null;
   });
 
@@ -832,7 +920,10 @@ app.whenReady().then(() => {
   // Whatever the OS asked us to open before the window existed.
   pendingLaunchTargets = launchTargetsFromArgv(process.argv);
 
-  // A <webview> that wants a popup (target=_blank, window.open) gets a new tab.
+  // A <webview> that wants a popup (target=_blank, window.open) gets a new tab,
+  // and a scripted popup gets a real child window so popup-based sign-in flows
+  // can answer through window.opener. Only the latter needs `allowpopups` on
+  // the webview element; see handleWindowOpen() for the split.
   // Keyboard shortcuts are captured for every webContents (UI + pages) so they
   // keep working while a page has focus.
   const wiredContents = new Set();
@@ -841,11 +932,12 @@ app.whenReady().then(() => {
       wiredContents.add(contents.id);
       contents.on('before-input-event', handleShortcut);
     }
-    contents.setWindowOpenHandler(({ url }) => {
-      if (/^https?:/i.test(url) && mainWindow) {
-        mainWindow.webContents.send('rechrome:open-tab', url);
-      }
-      return { action: 'deny' };
+    contents.setWindowOpenHandler(handleWindowOpen);
+
+    // Keep track of allowed popups: they must not outlive the main window.
+    contents.on('did-create-window', (popup) => {
+      popupWindows.add(popup);
+      popup.on('closed', () => popupWindows.delete(popup));
     });
 
     // Plain left-clicks on links: Electron does not navigate webviews on its

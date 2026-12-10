@@ -148,6 +148,14 @@ const SCRIPT = `
   await window.rechrome.settings.update({ linkClickOpensNewTab: false });
   check('googleSignInViaChrome setting exists', 'googleSignInViaChrome' in state.settings, JSON.stringify(state.settings.googleSignInViaChrome));
 
+  /* --- popups ------------------------------------------------------------ */
+  check('allowPopups setting exists', 'allowPopups' in state.settings, JSON.stringify(state.settings.allowPopups));
+  const popupOff = await window.rechrome.settings.update({ allowPopups: false });
+  check('allowPopups can be saved', popupOff && popupOff.allowPopups === false, JSON.stringify(popupOff.allowPopups));
+  await window.rechrome.settings.update({ allowPopups: true });
+  const guest = document.querySelector('webview');
+  check('webview lets pages call window.open', !!guest && guest.hasAttribute('allowpopups'));
+
   return results;
 })();
 `;
